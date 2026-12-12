@@ -639,18 +639,79 @@ class Qdl:
         logger.error(f"No such partition: {partition}")
         return False
 
-    def _read_lba_range(self, first_lba: int, sectors: int, label: str) -> Optional[bytes]:
-        """Chunked 0xB9 read of `sectors` sectors starting at `first_lba`.
+    def restore_mbr(self, image_path: str, force: bool = False) -> bool:
+        """Write sector 0 (the protective MBR) from a local copy."""
+        if not self._sahara:
+            raise RuntimeError("Not initialized")
 
-        Clips to the device's declared total sector count (self._total_sectors,
-        populated by read_gpt()) if known. The static partition table can
-        describe a larger disk than the device's own GPT header currently
-        declares (e.g. a smaller/replacement eMMC than this firmware's
-        partition layout was designed for); reading far past that declared
-        boundary has been observed to make the device stall/hang rather than
-        fail fast, so anything past it is refused instead of attempted.
-        """
-        if self._total_sectors is not None and first_lba + sectors > self._total_sectors:
+        path = Path(image_path)
+        if not path.is_file():
+            logger.error(f"No such file: {image_path}")
+            return False
+        data = path.read_bytes()
+        if len(data) < 512:
+            logger.error(f"{image_path} is {len(data)} bytes; need at least 512.")
+            return False
+        sector = data[:512]
+        if len(data) > 512:
+            logger.info(
+                f"{image_path} is {len(data)} bytes; using only the first 512 (sector 0)."
+            )
+
+        sig = sector[0x1FE:0x200]
+        ptype = sector[0x1BE + 4]
+        start = int.from_bytes(sector[0x1BE + 8 : 0x1BE + 12], "little")
+        count = int.from_bytes(sector[0x1BE + 12 : 0x1BE + 16], "little")
+        logger.info(
+            f"source sector 0: boot signature 0x{sig.hex()}, entry 1 type 0x{ptype:02x}, "
+            f"start LBA {start}, {count} sectors"
+        )
+        if not force:
+            if sig != b"\x55\xaa":
+                logger.error(
+                    "Refusing: source sector 0 has no 0x55AA boot signature. "
+                    "Pass --force to override."
+                )
+                return False
+            if ptype != 0xEE:
+                logger.error(
+                    f"Refusing: entry 1 type is 0x{ptype:02x}, expected 0xEE "
+                    "(GPT protective). Pass --force to override."
+                )
+                return False
+
+        logger.info("Writing sector 0...")
+        if not self._sahara.vendor_cmd_ba_write_raw(0, sector):
+            logger.error("0xBA write to LBA 0 failed.")
+            return False
+        logger.info("Write accepted; verifying...")
+
+        back = self._read_lba_range(0, self.PARTITION_READ_CHUNK_SECTORS, "mbr-verify")
+        if not back or len(back) < 512:
+            logger.warning(
+                "Could not read sector 0 back to verify. The write was accepted; "
+                "confirm with: dump --start-lba 0 --sectors 16384"
+            )
+            return True
+        if back[:512] == sector:
+            logger.info(
+                "VERIFIED: sector 0 on the device is byte-identical to the source."
+            )
+            return True
+        diff = [hex(i) for i, (a, b) in enumerate(zip(sector, back[:512])) if a != b]
+        logger.error(f"MISMATCH after write: {len(diff)} bytes still differ at {diff}")
+        return False
+
+    def _read_lba_range(
+        self, first_lba: int, sectors: int, label: str
+    ) -> Optional[bytes]:
+        """Chunked 0xB9 read of `sectors` sectors starting at `first_lba`."""
+        if not self._sahara:
+            raise RuntimeError("Not initialized")
+        if (
+            self._total_sectors is not None
+            and first_lba + sectors > self._total_sectors
+        ):
             available = max(0, self._total_sectors - first_lba)
             if available <= 0:
                 logger.error(
@@ -670,7 +731,7 @@ class Qdl:
         lba = first_lba
         while remaining > 0:
             n = min(self.PARTITION_READ_CHUNK_SECTORS, remaining)
-            chunk = self._sahara.vendor_cmd_b9_read_raw(lba, n)
+            chunk: bytes | None = self._sahara.vendor_cmd_b9_read_raw(lba, n)
             if chunk is None:
                 logger.error(f"Failed reading {label} at sector (lba) {lba} (n={n})")
                 return None
@@ -1053,10 +1114,6 @@ def handle_info(qdl: Qdl, args: argparse.Namespace):
 def handle_dump(qdl: Qdl, args: argparse.Namespace):
     output_img = Path(args.output)
 
-    # We read the GPT in every path: for --full it gives total disk sectors,
-    # for -p it's needed to resolve the partition, and for --sectors it's
-    # needed to know the device's real declared capacity so the raw read can
-    # be clipped instead of stalling the device past it.
     try:
         total_sectors = qdl.read_gpt()
     except Exception as e:
@@ -1064,14 +1121,8 @@ def handle_dump(qdl: Qdl, args: argparse.Namespace):
         return
 
     if args.full:
-        qdl.raw_dump_emmc(
-            output_img, total_sectors=total_sectors, resume=args.resume
-        )
+        qdl.raw_dump_emmc(output_img, total_sectors=total_sectors, resume=args.resume)
     elif args.sectors is not None:
-        # Arbitrary raw LBA range, independent of the partition table. Useful
-        # for regions the table doesn't cover at all, e.g. the protective MBR
-        # + primary GPT header + partition entry table + padding that sits
-        # before the first real partition entry.
         logger.info(
             f"Dumping raw range: lba={args.start_lba}, sectors={args.sectors}..."
         )
@@ -1193,6 +1244,13 @@ def handle_peek(qdl: Qdl, args: argparse.Namespace):
     if args.output:
         Path(args.output).write_bytes(data)
         logger.info(f"Saved to {args.output}")
+
+
+def handle_restore_mbr(qdl: Qdl, args: argparse.Namespace):
+    if qdl.restore_mbr(args.image, force=args.force):
+        logger.info("MBR restore completed.")
+    else:
+        logger.error("MBR restore failed.")
 
 
 def main():
@@ -1392,6 +1450,25 @@ Reads the first `count` bytes of eMMC sector `lba` using the vendor
         "-o", "--output", help="Optional path to save the raw bytes to."
     )
 
+    # Action: Restore MBR
+    mbr_parser = subparsers.add_parser(
+        "restore-mbr",
+        help="Rewrite sector 0 (the protective MBR) from a local copy.",
+        description="Writes LBA 0 the protective MBR from a local file.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    mbr_parser.add_argument(
+        "-i",
+        "--image",
+        required=True,
+        help="Local file whose first 512 bytes hold the good sector 0.",
+    )
+    mbr_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Write even if the source lacks a 0x55AA signature or a 0xEE entry 1.",
+    )
+
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -1417,6 +1494,7 @@ Reads the first `count` bytes of eMMC sector `lba` using the vendor
             "erase": handle_erase,
             "verify": handle_verify,
             "peek": handle_peek,
+            "restore-mbr": handle_restore_mbr,
         }
         dispatch_map[args.action](qdl, args)
     finally:

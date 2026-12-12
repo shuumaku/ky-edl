@@ -15,6 +15,8 @@ Kyocera has implemented vendor commands in EDL, let's use them!
 - Flash: Flash specific partitions or flash a full eMMC backup.
 - Partition integrity verification: Compare local file checksums against hardware-calculated partition checksums.
 - Sector peek: Read an arbitrary byte count from the start of a raw eMMC sector, without a full-sector aligned read.
+- Protective MBR restore: Rewrite sector 0 from a local copy, using a raw write that needs no
+  write-protect step.
 - Hardware operations: Clear write protection, run region erasures, and issue hardware resets.
 
 ---
@@ -72,9 +74,21 @@ It will connect with a device `KYOCERA_Android Android` and the notification LED
 
    `python ky-edl.py peek --sector-lba 1 --count 32`
 
+7. Restore the protective MBR at sector 0:
+
+   `python ky-edl.py restore-mbr -i lba0.img`
+
+   Extract the source sector from a known-good full dump first:
+
+   `dd if=full_emmc_backup.img of=lba0.img bs=512 count=1`
+
+   NOTE:
+   To compare it against a reference, read it as a raw range:
+   `python ky-edl.py dump --start-lba 0 --sectors 16384 -o head.img`
+
 > [!NOTE]
 > Your device may have a different VID/PID, and may not be detected. For such cases use `lsusb -v` to check your specific IDs.
-> Default: VID is `0482` and PID is `0a7f`
+> Default: VID is `0482` and PID is `0a7f`.
 
 ---
 
