@@ -23,15 +23,24 @@ Kyocera has implemented vendor commands in EDL, let's use them!
 
 ## Prerequisites
 
-Ensure you have Python 3.8+ installed along with `libusb` dependencies required by `pyusb` / `usblib`.
+Ensure you have Python 3.8+ installed along with `libusb` dependencies required by `pyusb`.
 
 Generally, in Linux:
 
 ```shell
 python3 -m venv .venv
 source .venv/bin/activate
-python3 -m pip install pyusb usblib
+python3 -m pip install pyusb
 ```
+
+In Windows (PowerShell):
+```
+py -m venv .venv
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\.venv\Scripts\Activate.ps1
+py -m pip install pyusb libusb-package
+```
+You may need to use [Zadig](https://zadig.akeo.ie/)
 
 ## Entering RAMDUMP mode:
 
@@ -42,7 +51,7 @@ To enter RAMDUMP mode, you have 2 methods:
 > [!NOTE]
 > On Linux/MacOS, you can run `echo "DEVKEYDL" > "NOTPUSH"` in the root directory of the SD card.
 
-2. use a deepflash cable.
+2. use a EDL cable.
 
 It will connect with a device `KYOCERA_Android Android` and the notification LED will be green (if LED exists).
 
